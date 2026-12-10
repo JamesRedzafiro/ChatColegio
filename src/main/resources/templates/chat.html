@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="es" xmlns:th="http://www.thymeleaf.org">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatColegio · Mensajería Escolar Distribuida</title>
+<script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/stompjs@2.3.3/lib/stomp.min.js"></script>
+<style>
+:root{--bg:#0f172a;--panel:#1e293b;--line:rgba(255,255,255,.1);--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--ok:#10b981}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:400 14px/1.45 system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:14px;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+header h1{margin:0;font-size:17px;flex:1}
+.badge{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(56,189,248,.15);color:var(--accent);border:1px solid rgba(56,189,248,.3)}
+select,input,button{font:inherit;color:inherit;background:#0f172a;border:1px solid var(--line);border-radius:6px;padding:7px 10px}
+button{cursor:pointer;background:var(--accent);color:#0f172a;font-weight:600;border-color:var(--accent)}
+.grid{flex:1;display:grid;grid-template-columns:280px 1fr;min-height:0}
+aside{border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.side-top{padding:10px;border-bottom:1px solid var(--line);display:grid;gap:8px}
+.list{overflow:auto;flex:1}
+.item{padding:11px 14px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;justify-content:space-between;align-items:center}
+.item:hover,.item.active{background:rgba(56,189,248,.12)}
+.unread{background:var(--ok);color:#052e16;font-size:11px;font-weight:700;padding:1px 7px;border-radius:99px}
+section{display:flex;flex-direction:column;min-height:0}
+#msgs{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:72%;padding:9px 12px;border-radius:10px;background:var(--panel);border:1px solid var(--line)}
+.msg.me{align-self:flex-end;background:#0c4a6e;border-color:rgba(56,189,248,.35)}
+.meta{font-size:11px;color:var(--muted);margin-bottom:3px}
+form{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
+form input{flex:1}
+@media(max-width:700px){.grid{grid-template-columns:1fr}aside{max-height:38vh}}
+</style>
+</head>
+<body>
+<header>
+  <h1>ChatColegio · Mensajería Escolar Distribuida</h1>
+  <span class="badge" th:text="'Broker: ' + ${brokerMode}">Broker: LOCAL_STOMP</span>
+  <span class="badge" id="wsState">WS: conectando…</span>
+  <label style="font-size:12px;color:var(--muted)">Usuario activo (abre 2 pestañas para probar en vivo):
+    <select id="activeUser">
+      <option th:each="u : ${usuarios}" th:value="${u.id}" th:text="${u.nombreCompleto + ' (' + u.rol + ')'}"></option>
+    </select>
+  </label>
+</header>
+<div class="grid">
+  <aside>
+    <div class="side-top">
+      <input id="searchUser" placeholder="Buscar docente o estudiante…">
+      <div id="searchResults"></div>
+    </div>
+    <div class="list" id="convList"></div>
+  </aside>
+  <section>
+    <div id="msgs"><div style="color:var(--muted)">Selecciona una conversación para iniciar el chat en tiempo real.</div></div>
+    <form id="sendForm">
+      <input id="msgInput" placeholder="Escribe un mensaje..." autocomplete="off" required>
+      <button type="submit">Enviar</button>
+    </form>
+  </section>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+let stomp=null, sub=null, currentConv=null;
+const uid=()=>Number($('#activeUser').value);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function connectWs(){
+  const sock=new SockJS('/ws-chat');
+  stomp=Stomp.over(sock); stomp.debug=null;
+  stomp.connect({},()=>{$('#wsState').textContent='WS: conectado'; if(currentConv) subscribeConv(currentConv);},
+    ()=>{$('#wsState').textContent='WS: reconectando…'; setTimeout(connectWs,3000);});
+}
+function subscribeConv(id){
+  if(sub) sub.unsubscribe();
+  if(stomp && stomp.connected){
+    sub=stomp.subscribe('/topic/conversations/'+id, frame=>{
+      appendMsg(JSON.parse(frame.body)); loadConvs();
+    });
+  }
+}
+async function loadConvs(){
+  const r=await fetch('/conversations',{headers:{'X-User-Id':uid()}});
+  const list=await r.json();
+  $('#convList').innerHTML=list.map(c=>{
+    const other=(c.participants||[]).find(p=>p.id!==uid())||(c.participants||[])[0]||{nombres:'Chat',apellidos:''};
+    const name=`${other.nombres||''} ${other.apellidos||''}`.trim();
+    const preview=c.lastMessage?esc(c.lastMessage.contenido).slice(0,38):'Sin mensajes';
+    return `<div class="item ${c.id===currentConv?'active':''}" onclick="openConv('${c.id}')">
+      <div><strong>${esc(name)}</strong><div style="font-size:12px;color:var(--muted)">${preview}</div></div>
+      ${c.unreadCount>0?`<span class="unread">${c.unreadCount}</span>`:''}
+    </div>`;
+  }).join('')||'<div style="padding:14px;color:var(--muted)">Sin conversaciones aún.</div>';
+}
+async function openConv(id){
+  currentConv=id; subscribeConv(id);
+  await fetch(`/conversations/${id}/read`,{method:'PATCH',headers:{'X-User-Id':uid()}});
+  const r=await fetch(`/conversations/${id}/messages?limit=50`);
+  const data=await r.json();
+  $('#msgs').innerHTML='';
+  (data.items||[]).forEach(appendMsg);
+  loadConvs();
+}
+function appendMsg(m){
+  if(!m||!m.contenido) return;
+  if(m.id && document.querySelector(`[data-mid="${m.id}"]`)) return;
+  const me=m.remitente && m.remitente.id===uid();
+  const el=document.createElement('div');
+  el.className='msg'+(me?' me':''); el.dataset.mid=m.id||'';
+  const sender=m.remitente?`${m.remitente.nombres} ${m.remitente.apellidos}`:'Usuario';
+  el.innerHTML=`<div class="meta">${esc(sender)} · ${esc((m.createdAt||'').toString().slice(11,16))} · ${esc(m.status||'SENT')}</div><div>${esc(m.contenido)}</div>`;
+  $('#msgs').appendChild(el);
+  $('#msgs').scrollTop=$('#msgs').scrollHeight;
+}
+$('#sendForm').onsubmit=async e=>{
+  e.preventDefault(); if(!currentConv) return;
+  const text=$('#msgInput').value.trim(); if(!text) return;
+  const payload={conversationId:currentConv,senderId:uid(),content:text,clientMessageId:'cli-'+Date.now()+'-'+Math.random().toString(36).slice(2,7)};
+  $('#msgInput').value='';
+  if(stomp && stomp.connected){ stomp.send('/app/chat.send',{},JSON.stringify(payload)); }
+  else { await fetch(`/conversations/${currentConv}/messages`,{method:'POST',headers:{'Content-Type':'application/json','X-User-Id':uid()},body:JSON.stringify(payload)}); openConv(currentConv); }
+};
+$('#searchUser').oninput=async e=>{
+  const q=e.target.value.trim(); if(!q){$('#searchResults').innerHTML='';return;}
+  const r=await fetch('/users?search='+encodeURIComponent(q));
+  const users=(await r.json()).filter(u=>Number(u.id)!==uid());
+  $('#searchResults').innerHTML=users.map(u=>`<button style="width:100%;margin-top:4px;text-align:left" onclick="startConv('${u.id}')">Iniciar chat con ${esc(u.displayName)}</button>`).join('');
+};
+async function startConv(targetId){
+  const r=await fetch('/conversations',{method:'POST',headers:{'Content-Type':'application/json','X-User-Id':uid()},body:JSON.stringify({userId:String(targetId)})});
+  const c=await r.json(); $('#searchUser').value=''; $('#searchResults').innerHTML='';
+  await loadConvs(); openConv(c.id);
+}
+$('#activeUser').onchange=()=>{currentConv=null;$('#msgs').innerHTML='<div style="color:var(--muted)">Selecciona una conversación.</div>';loadConvs();};
+connectWs(); loadConvs();
+</script>
+</body>
+</html>
